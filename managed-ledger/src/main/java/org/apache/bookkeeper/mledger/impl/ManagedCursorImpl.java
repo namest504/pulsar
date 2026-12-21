@@ -318,6 +318,12 @@ public class ManagedCursorImpl implements ManagedCursor {
             this.alignAcknowledgeStatusAfterPersisted = alignAcknowledgeStatusAfterPersisted;
         }
 
+        MarkDeleteEntry withProperties(Map<String, Long> newProperties) {
+            MarkDeleteEntry entry = new MarkDeleteEntry(newPosition, newProperties, callback, ctx);
+            entry.callbackGroup = callbackGroup;
+            return entry;
+        }
+
         public void triggerComplete() {
             // Trigger the final callback after having (eventually) triggered the switchin-ledger operation. This
             // will ensure that no race condition will happen between the next mark-delete and the switching
@@ -464,6 +470,56 @@ public class ManagedCursorImpl implements ManagedCursor {
         this.ledgerForceRecovery = getConfig().isLedgerForceRecovery();
     }
 
+    /**
+     * Adopts the stored record as the cached one unless a concurrent write or refresh has already
+     * moved the cache past its version. The version check and the publication run in one critical
+     * section: with them split, a conflict refresh waiting on its asynchronous ownership check
+     * could complete on another thread in between and install a newer snapshot that this update
+     * would then roll back. A refresh that began from {@code expectedStat} may adopt a record from
+     * a different node, as happens when a metadata store migration changes the creation timestamp.
+     * Once the cache has moved past {@code expectedStat}, a record from a different node no longer
+     * overrides it: the stores' wall clocks cannot order the two nodes.
+     *
+     * @return whether the record was adopted; retained-ledger cleanup and the completion of the
+     *         caller's future stay with the caller, outside the lock
+     */
+    private boolean adoptCursorInfoIfNotOlder(ManagedCursorInfo cursorInfo, Stat stat, Stat expectedStat) {
+        // The three fields describe one persisted cursor state: the properties are rebuilt from
+        // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
+        // is written last: a lock-free reader that observes the new stat then also observes the
+        // new properties, as the pre-existing volatile ordering guaranteed.
+        Map<String, String> rebuiltProperties = new HashMap<>();
+        for (int i = 0; i < cursorInfo.getCursorPropertiesCount(); i++) {
+            StringProperty property = cursorInfo.getCursorPropertyAt(i);
+            rebuiltProperties.put(property.getName(), property.getValue());
+        }
+        synchronized (cursorPropertiesLock) {
+            Stat localStat = this.cursorLedgerStat;
+            boolean notOlder;
+            if (localStat == null || localStat == expectedStat) {
+                // No concurrent write or refresh moved the cache while this operation was in flight.
+                // The different creation timestamp may be from a metadata store migration.
+                notOlder = true;
+            } else if (localStat.getCreationTimestamp() == stat.getCreationTimestamp()) {
+                // Same node: the version must not go back.
+                notOlder = localStat.getVersion() <= stat.getVersion();
+            } else {
+                // The cache has moved and the record is from a different node. A metadata-store
+                // wall clock cannot order the two nodes — during an online migration the target
+                // store assigns a creation timestamp that can be smaller than the source's — so a
+                // different creation timestamp never overrides the moved cache, the same way
+                // reconcileCursorLedgerPublication treats it.
+                notOlder = false;
+            }
+            if (notOlder) {
+                this.managedCursorInfo = cursorInfo;
+                this.cursorProperties = Collections.unmodifiableMap(rebuiltProperties);
+                this.cursorLedgerStat = stat;
+            }
+            return notOlder;
+        }
+    }
+
     private void updateCursorLedgerStat(ManagedCursorInfo cursorInfo, Stat stat) {
         // The three fields describe one persisted cursor state: the properties are rebuilt from
         // the info so a version refresh cannot pair a fresh stat with stale properties. The stat
@@ -584,7 +640,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                     @Override
                     public void operationComplete(Void result, Stat stat) {
                         log.info("Updated ledger cursor");
-                        updateCursorLedgerStat(copy, stat);
+                        // A delayed success reply can arrive after a conflict refresh or a later
+                        // write has already moved the cache past this write's version. The check
+                        // and the publication are atomic, so a concurrent refresh cannot install
+                        // a newer snapshot in between; a committed reply too old to adopt still
+                        // reports success.
+                        if (adoptCursorInfoIfNotOlder(copy, stat, lastCursorLedgerStat)) {
+                            deleteUnreferencedRetainedCursorLedgers(copy, stat);
+                        }
                         updateCursorPropertiesResult.complete(result);
                     }
 
@@ -594,7 +657,52 @@ public class ManagedCursorImpl implements ManagedCursor {
                                 .attr("properties", newProperties)
                                 .exception(e)
                                 .log("Error while updating ledger cursor properties");
-                        updateCursorPropertiesResult.completeExceptionally(e);
+                        // Read first: the ownership may move between the check and the read.
+                        ledger.getStore().asyncGetCursorInfo(ledger.getName(), name, new MetaStoreCallback<>() {
+                            @Override
+                            public void operationComplete(ManagedCursorInfo current, Stat stat) {
+                                // The publication id identifies this attempt's own committed write.
+                                // MetaStoreImpl stamps one on every cursor-info write; a store that
+                                // stamps none cannot be recognized, and the call fails with the
+                                // original error.
+                                boolean ownWrite = !copy.getPublication().isEmpty()
+                                        && copy.getPublication().equals(current.getPublication());
+                                Runnable fail = () -> updateCursorPropertiesResult.completeExceptionally(e);
+                                if (ledger.mlOwnershipChecker == null) {
+                                    // Without a checker, adopt only this cursor's own write, never
+                                    // another writer's version, and not once the cursor is closed.
+                                    if (ownWrite) {
+                                        if (!state.isClosed()
+                                                && adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                        }
+                                        updateCursorPropertiesResult.complete(null);
+                                    } else {
+                                        fail.run();
+                                    }
+                                    return;
+                                }
+                                FutureUtil.supplySafely(ledger.mlOwnershipChecker).whenComplete((owned, error) -> {
+                                    if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed()) {
+                                        if (adoptCursorInfoIfNotOlder(current, stat, lastCursorLedgerStat)) {
+                                            deleteUnreferencedRetainedCursorLedgers(current, stat);
+                                        }
+                                        if (ownWrite) {
+                                            updateCursorPropertiesResult.complete(null);
+                                            return;
+                                        }
+                                    }
+                                    fail.run();
+                                });
+                            }
+
+                            @Override
+                            public void operationFailed(MetaStoreException readError) {
+                                // Best effort: the cache keeps the pre-write state and the caller
+                                // sees the original error.
+                                updateCursorPropertiesResult.completeExceptionally(e);
+                            }
+                        });
                     }
                 });
 
@@ -654,43 +762,58 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public boolean putProperty(String key, Long value) {
-        if (lastMarkDeleteEntry != null) {
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
-                Map<String, Long> properties = last.properties;
-                Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
-                newProperties.put(key, value);
-
-                MarkDeleteEntry newLastMarkDeleteEntry = new MarkDeleteEntry(last.newPosition, newProperties,
-                        last.callback, last.ctx);
-                newLastMarkDeleteEntry.callbackGroup = last.callbackGroup;
-
-                return newLastMarkDeleteEntry;
-            });
-            return true;
-        }
-        return false;
+        return updateProperties(properties -> {
+            Map<String, Long> newProperties = properties == null ? new HashMap<>() : new HashMap<>(properties);
+            newProperties.put(key, value);
+            return newProperties;
+        });
     }
 
     @Override
     public boolean removeProperty(String key) {
-        if (lastMarkDeleteEntry != null) {
-            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> {
-                Map<String, Long> properties = last.properties;
-                if (properties != null && properties.containsKey(key)) {
-                    Map<String, Long> newProperties = new HashMap<>(properties);
-                    newProperties.remove(key);
+        return updateProperties(properties -> {
+            if (properties != null && properties.containsKey(key)) {
+                Map<String, Long> newProperties = new HashMap<>(properties);
+                newProperties.remove(key);
+                return newProperties;
+            }
+            return properties;
+        });
+    }
 
-                    MarkDeleteEntry newLastMarkDeleteEntry = new MarkDeleteEntry(last.newPosition, newProperties,
-                            last.callback, last.ctx);
-                    newLastMarkDeleteEntry.callbackGroup = last.callbackGroup;
-
-                    return newLastMarkDeleteEntry;
+    /**
+     * Applies a change of the cursor properties to the last mark-delete entry and to the mark-deletes queued behind
+     * a read or a metadata ledger switch. A queued entry captured its properties when it was admitted and is
+     * persisted as it is, so a change that skipped it would be overwritten when the queue is flushed. A queued
+     * cursor reset is left as it is: it replaces the acknowledgment state, including the properties, once it is
+     * persisted, so the entry it persists has to match the state it installs.
+     *
+     * @param update returns the new properties for the given ones, or the given instance when nothing changes
+     * @return false if the cursor has no mark-delete entry yet
+     */
+    private boolean updateProperties(Function<Map<String, Long>, Map<String, Long>> update) {
+        synchronized (pendingMarkDeleteOps) {
+            if (lastMarkDeleteEntry == null) {
+                return false;
+            }
+            LAST_MARK_DELETE_ENTRY_UPDATER.updateAndGet(this, last -> withUpdatedProperties(last, update));
+            if (!pendingMarkDeleteOps.isEmpty()) {
+                List<MarkDeleteEntry> queued = drainPendingMarkDeletes();
+                for (MarkDeleteEntry entry : queued) {
+                    pendingMarkDeleteOps.add(withUpdatedProperties(entry, update));
                 }
-                return last;
-            });
+            }
             return true;
         }
-        return false;
+    }
+
+    private MarkDeleteEntry withUpdatedProperties(MarkDeleteEntry entry,
+                                                  Function<Map<String, Long>, Map<String, Long>> update) {
+        if (entry.resetsCursor) {
+            return entry;
+        }
+        Map<String, Long> newProperties = update.apply(entry.properties);
+        return newProperties == entry.properties ? entry : entry.withProperties(newProperties);
     }
 
     /**
@@ -1136,7 +1259,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      */
     private void readEntriesWithSkip(int numOfEntriesToRead, long maxSizeBytes, ReadEntriesCallback callback,
                                      Object ctx, Position maxPosition, Predicate<Position> skipCondition) {
-        PENDING_READ_OPS_UPDATER.incrementAndGet(this);
+        readOperationStarted();
         // Skip deleted entries.
         boolean skipOnlyMessageDeleted = skipCondition == null;
         OpReadEntry op;
@@ -1319,6 +1442,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
             op.skipOnlyMessageDeleted = skipOnlyMessageDeleted;
+            Position waitPosition = op.readPosition;
             WaitingRead waitingRead = new WaitingRead(op);
             if (!WAITING_READ_OP_UPDATER.compareAndSet(this, null, waitingRead)) {
                 op.recycle();
@@ -1326,7 +1450,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
 
-            log.debug().attr("readPosition", op.readPosition).log("Deferring retry of read at position");
+            log.debug().attr("readPosition", waitPosition).log("Deferring retry of read at position");
 
             // Check again for new entries after the configured time, then if still no entries are available register
             // to be notified
@@ -1349,7 +1473,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             log.debug().attr("opReadId", opReadId).log("Re-trying the read for op id");
 
             if (isClosed()) {
-                callback.readEntriesFailed(new CursorAlreadyClosedException("Cursor was already closed"), ctx);
+                failWaitingRead(waitingRead, new CursorAlreadyClosedException("Cursor was already closed"));
                 return;
             }
 
@@ -1372,7 +1496,7 @@ public class ManagedCursorImpl implements ManagedCursor {
                     log.debug()
                             .attr("readPosition", op.readPosition)
                             .log("Cancelled notification and scheduled read at");
-                    PENDING_READ_OPS_UPDATER.incrementAndGet(this);
+                    readOperationStarted();
                     ledger.asyncReadEntries(op);
                 } else {
                     log.debug().attr("opReadId", opReadId).log("Notification was already cancelled for op id");
@@ -1396,7 +1520,14 @@ public class ManagedCursorImpl implements ManagedCursor {
                 }
             }
         } catch (Throwable t) {
-            callback.readEntriesFailed(new ManagedLedgerException(t), ctx);
+            failWaitingRead(waitingRead, new ManagedLedgerException(t));
+        }
+    }
+
+    private void failWaitingRead(WaitingRead waitingRead, ManagedLedgerException exception) {
+        // A cancellation, notification or close may already have claimed this registration.
+        if (WAITING_READ_OP_UPDATER.compareAndSet(this, waitingRead, null)) {
+            waitingRead.op.failWaitingRead(exception);
         }
     }
 
@@ -1727,7 +1858,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         Position startPosition;
         switch (constraint) {
             case SearchAllAvailableEntries ->
-                    startPosition = start == null ?  getFirstPosition() : start;
+                    startPosition = start == null ? getFirstPosition() : start;
             case SearchActiveEntries -> {
                 if (start == null) {
                     startPosition = ledger.getNextValidPosition(markDeletePosition);
@@ -1743,10 +1874,9 @@ public class ManagedCursorImpl implements ManagedCursor {
                 return;
             }
         }
-        // startPosition can't be null, should never go here.
+        // A reopened, empty terminated ledger has no first data ledger.
         if (startPosition == null) {
-            callback.findEntryFailed(new ManagedLedgerException("Couldn't find start position"),
-                    Optional.empty(), ctx);
+            callback.findEntryComplete(null, ctx);
             return;
         }
         // Calculate the end position
@@ -1815,8 +1945,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public Position getFirstPosition() {
-        Long firstLedgerId = ledger.getLedgersInfo().firstKey();
-        return firstLedgerId == null ? null : PositionFactory.create(firstLedgerId, 0);
+        Map.Entry<Long, LedgerInfo> firstLedger = ledger.getLedgersInfo().firstEntry();
+        return firstLedger == null ? null : PositionFactory.create(firstLedger.getKey(), 0);
     }
 
     protected void internalResetCursor(Position proposedReadPosition,
@@ -1892,8 +2022,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             MSG_CONSUMED_COUNTER_UPDATER.addAndGet(ManagedCursorImpl.this,
                     -ackedEntriesAfterMdPosition.get().longValue());
             markDeletePosition = newMarkDeletePosition;
-            lastMarkDeleteEntry = new MarkDeleteEntry(newMarkDeletePosition, isCompactionCursor()
-                    ? getProperties() : Collections.emptyMap(), null, null);
+            lastMarkDeleteEntry = new MarkDeleteEntry(newMarkDeletePosition, getProperties(), null, null);
             individualDeletedMessages.clear();
             if (batchDeletedIndexes != null) {
                 batchDeletedIndexes.clear();
@@ -1961,8 +2090,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         persistentMarkDeletePosition = null;
         inProgressMarkDeletePersistPosition = null;
-        internalAsyncMarkDelete(newMarkDeletePosition, isCompactionCursor() ? null : Collections.emptyMap(),
-                new MarkDeleteCallback() {
+        // A reset only moves the positions: keep the cursor properties (e.g. the replicated-subscription flag).
+        internalAsyncMarkDelete(newMarkDeletePosition, null, new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 finalCallback.operationComplete();
@@ -2496,7 +2625,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     @Override
     public void asyncClearBacklog(final ClearBacklogCallback callback, Object ctx) {
-        asyncMarkDelete(ledger.getLastPosition(), new MarkDeleteCallback() {
+        asyncMarkDelete(ledger.getLastPosition(), null, new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 callback.clearBacklogComplete(ctx);
@@ -2559,7 +2688,7 @@ public class ManagedCursorImpl implements ManagedCursor {
             lock.readLock().unlock();
         }
 
-        asyncMarkDelete(positionAfterN, new MarkDeleteCallback() {
+        asyncMarkDelete(positionAfterN, null, new MarkDeleteCallback() {
                     @Override
                     public void markDeleteComplete(Object ctx) {
                         callback.skipEntriesComplete(ctx);
@@ -2860,8 +2989,11 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
             updateLastMarkDeleteEntryToLatest(moveForwardPosition, properties);
+            // Set the flag only after the entry holds the deferred position: a concurrent flush() clears the flag
+            // and reads the entry, so setting it first lets flush() read the older entry, get rejected and leave
+            // the cursor clean while the deferred position is not persisted.
+            isDirty = true;
             callback.markDeleteComplete(ctx);
             return;
         }
@@ -3286,8 +3418,8 @@ public class ManagedCursorImpl implements ManagedCursor {
                 if (batchAckChanged) {
                     // A partial batch ACK changes cursor state without creating an individual-delete range
                     // that would otherwise schedule a mark-delete write.
-                    isDirty = true;
                     updateLastMarkDeleteEntryToLatest(markDeletePosition, null);
+                    isDirty = true;
                 }
                 callback.deleteComplete(ctx);
             }
@@ -3295,8 +3427,8 @@ public class ManagedCursorImpl implements ManagedCursor {
 
         // Apply rate limiting to mark-delete operations
         if (markDeleteLimiter != null && !markDeleteLimiter.tryAcquire()) {
-            isDirty = true;
             updateLastMarkDeleteEntryToLatest(newMarkDeletePosition, null);
+            isDirty = true;
             callback.deleteComplete(ctx);
             return;
         }
@@ -3730,7 +3862,23 @@ public class ManagedCursorImpl implements ManagedCursor {
                         boolean notOlder = localStat == null || localStat == expectedStat
                                 || (localStat.getCreationTimestamp() == stat.getCreationTimestamp()
                                 && localStat.getVersion() <= stat.getVersion());
-                        if (error == null && Boolean.TRUE.equals(owned) && !state.isClosed() && notOlder) {
+                        // A closing cursor waits for an in-flight ledger switch to finish, so install
+                        // the confirmed ledger while Closing only while that switch is still pending:
+                        // the close then writes its final ACK snapshot to the new ledger. When no
+                        // switch is in flight the close has already run (and failed) on its own, so
+                        // the publication must fail and the committed ledger stays retained for a
+                        // later owner instead of reopening the cursor. Only install while Closing
+                        // when the read-back confirms this publication committed: otherwise the
+                        // read-back found a newer checkpoint written by another owner, and
+                        // installing its version would let the close write pass its version check
+                        // and overwrite that checkpoint with this cursor's older ACK snapshot.
+                        boolean switchStillPending;
+                        synchronized (pendingMarkDeleteOps) {
+                            switchStillPending = !ledgerSwitchFuture.isDone();
+                        }
+                        boolean mayInstallLedger = !state.isClosed()
+                                || (state == State.Closing && switchStillPending && committed);
+                        if (error == null && Boolean.TRUE.equals(owned) && mayInstallLedger && notOlder) {
                             updateCursorLedgerStat(current, stat);
                             if (committed) {
                                 updateIdlePersisted(lastActiveToPersist);
@@ -3924,8 +4072,7 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
         WaitingRead waitingRead = WAITING_READ_OP_UPDATER.getAndSet(this, WAITING_READ_FOR_CLOSED_CURSOR);
         if (waitingRead != null && waitingRead != WAITING_READ_FOR_CLOSED_CURSOR) {
-            OpReadEntry opReadEntry = waitingRead.op;
-            opReadEntry.readEntriesFailed(new CursorAlreadyClosedException("Cursor is closing"), opReadEntry.ctx);
+            waitingRead.op.failWaitingRead(new CursorAlreadyClosedException("Cursor is closing"));
         }
     }
 
@@ -4659,11 +4806,10 @@ public class ManagedCursorImpl implements ManagedCursor {
             if (isClosed()) {
                 // If the cursor is closed, we should not read any more entries
                 log.debug("Cursor is already closed, ignoring notification");
-                opReadEntry.readEntriesFailed(new ManagedLedgerException.CursorAlreadyClosedException(
-                        "Cursor was already closed"), opReadEntry.ctx);
+                opReadEntry.failWaitingRead(new CursorAlreadyClosedException("Cursor was already closed"));
                 return;
             }
-            PENDING_READ_OPS_UPDATER.incrementAndGet(this);
+            readOperationStarted();
             opReadEntry.readPosition = getReadPosition();
             ledger.asyncReadEntries(opReadEntry);
         } else {
@@ -4736,6 +4882,11 @@ public class ManagedCursorImpl implements ManagedCursor {
         if (completedSwitch != null) {
             completedSwitch.complete(null);
         }
+    }
+
+    // Count each dispatched operation once, including each scan batch but excluding waits and continuations.
+    void readOperationStarted() {
+        PENDING_READ_OPS_UPDATER.incrementAndGet(this);
     }
 
     void readOperationCompleted() {

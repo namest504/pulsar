@@ -18,23 +18,22 @@
  */
 package org.apache.pulsar.broker.stats.prometheus;
 
-import io.prometheus.client.CounterMetricFamily;
-import java.util.List;
+import static org.assertj.core.api.Assertions.assertThat;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
+import org.testng.annotations.Test;
 
-/**
- * Opt-in counter family whose Prometheus text TYPE declaration uses its {@code _total} sample name.
- *
- * <p>The Prometheus client normalizes counter family names by removing {@code _total}. New custom
- * collectors can use this family to request the matching TYPE name from
- * {@link PrometheusMetricsGeneratorUtils}, without changing how existing collectors are exported.
- * Only total samples are added by this family; it does not generate {@code _created} samples.
- */
-public final class PrometheusCounterMetricFamily extends CounterMetricFamily {
-    public PrometheusCounterMetricFamily(String name, String help, List<String> labelNames) {
-        super(name, help, labelNames);
-    }
+@Test(groups = "broker")
+public class MetricsExportsTest {
 
-    String getPrometheusTypeName() {
-        return name + "_total";
+    private static final String VERSION_INFO = "pulsar_version_info";
+
+    @Test
+    public void testRegisterPutsTheNettyDirectMemoryGaugesAndTheVersionOnTheGivenRegistry() {
+        PrometheusRegistry registry = new PrometheusRegistry();
+        MetricsExports.register(registry);
+        assertThat(registry.scrape().stream().map(metric -> metric.getMetadata().getPrometheusName()).toList())
+                .as("metrics in a scrape of the registry given to MetricsExports.register")
+                .containsExactlyInAnyOrder("jvm_memory_direct_bytes_used", "jvm_memory_direct_bytes_max",
+                        VERSION_INFO);
     }
 }
